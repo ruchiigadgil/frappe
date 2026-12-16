@@ -925,10 +925,61 @@ def check_safe_sql_query(query: str, throw: bool = True) -> bool:
 	if query.startswith("explain") and re.search(r"analy[sz]e", query):
 		return _reject_sql_query(_("Read-Only queries are allowed"), throw)
 
-	if "__auth" in query:
+	# U&"__\0041uth" spells an identifier with escape codes
+	if "__auth" in query or re.search(r"u&\s*[\"']", query):
 		return _reject_sql_query(_("Reading passwords is not allowed"), throw)
 
+	if frappe.db.db_type == "postgres":
+		code = _postgres_code_without_strings(query)
+
+		# SELECT ... INTO creates a table
+		if re.search(r'(?<!")\binto\b(?!")', code):
+			return _reject_sql_query(_("Read-Only queries are allowed"), throw)
+
+		# these run a query given as text or expose column values, so a table name can be built at runtime
+		if re.search(r"_to_xml|\bts_stat\b|\bts_rewrite\b|\bpg_stat", code):
+			return _reject_sql_query(_("Reading passwords is not allowed"), throw)
+
 	return True
+
+
+def _postgres_code_without_strings(query: str) -> str:
+	"""Return the query with string literals and comments blanked out, lexed the way postgres does.
+
+	Quoted identifiers are kept, so a quoted function name is still matched.
+	"""
+	from frappe.database.postgres.database import (
+		NONSTANDARD_SQL_TOKEN_PATTERN,
+		SQL_TOKEN_PATTERN,
+		skip_block_comment,
+	)
+
+	pattern = SQL_TOKEN_PATTERN if _postgres_standard_strings() else NONSTANDARD_SQL_TOKEN_PATTERN
+
+	code, position = [], 0
+	while position < len(query):
+		token = pattern.match(query, position)
+		text, position = token.group(), token.end()
+		if token.lastgroup == "comment":
+			position = skip_block_comment(query, position)
+			code.append(" ")
+		elif (
+			token.lastgroup == "space"
+			or text[0] == "'"
+			or text[1:2] == "'"
+			or (text[0] == "$" and not text[1:2].isdigit() and len(text) > 1)
+		):
+			# whitespace, -- comments, and string, escape, bit, hex or dollar-quoted literals
+			code.append(" ")
+		else:
+			code.append(text)
+
+	return "".join(code)
+
+
+def _postgres_standard_strings() -> bool:
+	# a query can change this setting, so read the value the server reports now
+	return frappe.db._conn.info.parameter_status("standard_conforming_strings") == "on"
 
 
 def _reject_sql_query(message: str, throw: bool) -> bool:

@@ -197,6 +197,71 @@ class TestSafeExec(IntegrationTestCase):
 
 		self.assertTrue(safe_exec_utils.check_safe_sql_query("explain select name from tabToDo", throw=False))
 
+	def test_sql_auth_blocked_with_unicode_escape(self):
+		for query in (
+			'select password from U&"__\\0041uth"',
+			"select password from u& \"__!0041uth\" uescape '!'",
+			"select u&'\\0041'",
+		):
+			self.assertFalse(safe_exec_utils.check_safe_sql_query(query, throw=False), query)
+
+	def test_sql_postgres_writes_and_dynamic_queries_blocked(self):
+		with (
+			patch.object(frappe.db, "db_type", "postgres"),
+			patch.object(safe_exec_utils, "_postgres_standard_strings", return_value=True),
+		):
+			for query in (
+				"select 1 into guard_test_table",
+				"SELECT name INTO TEMP t FROM tabToDo",
+				"select 1 into/**/guard_test_table",
+				"select 1 /* ' */ into t /* ' */",
+				"select 1 /* /* ' */ */ into t -- '",
+				"select 1 \"a'b\" into t --'",
+				"select e'\\'' into t --'",
+				"select $$ ' $$ into t",
+				"select $x$ ' $x$ into t",
+				"select query_to_xml('select password from \"__' || 'Auth\"', true, false, '')",
+				"select pg_catalog.table_to_xml(('\"__' || 'Auth\"')::regclass, true, false, '')",
+				"select database_to_xml(true, false, '')",
+				"select \"query_to_xml\"('select 1', true, false, '')",
+				"select * from ts_stat('select to_tsvector(password) from \"__' || 'Auth\"')",
+				"select most_common_vals from pg_stats where tablename = '__' || 'Auth'",
+			):
+				self.assertFalse(safe_exec_utils.check_safe_sql_query(query, throw=False), query)
+
+	def test_sql_postgres_reads_allowed(self):
+		with (
+			patch.object(frappe.db, "db_type", "postgres"),
+			patch.object(safe_exec_utils, "_postgres_standard_strings", return_value=True),
+		):
+			for query in (
+				"select name from \"tabToDo\" where description like '%into%'",
+				"select name from \"tabNote\" where title = 'it''s into the ts_stat'",
+				"select name from \"tabNote\" where title = E'a\\\\b into'",
+				"select name from \"tabNote\" where title = 'a\\'' into t --'",
+				'select name from "tabNote" where title = $$into$$',
+				'select name as "into" from "tabToDo"',
+				"select 1 -- into t",
+				"select 1 /* into t */",
+				"select name from \"tabUser\" where name like '%author%'",
+				'select name from "tabToDo" where description = %(value)s and idx > $1',
+			):
+				self.assertTrue(safe_exec_utils.check_safe_sql_query(query, throw=False), query)
+
+	def test_sql_postgres_into_after_backslash_quote_blocked_without_standard_strings(self):
+		# with standard_conforming_strings off, \' does not end the string, so INTO is outside it
+		with (
+			patch.object(frappe.db, "db_type", "postgres"),
+			patch.object(safe_exec_utils, "_postgres_standard_strings", return_value=False),
+		):
+			self.assertFalse(safe_exec_utils.check_safe_sql_query("select 'a\\'' into t --'", throw=False))
+
+	def test_sql_mariadb_select_into_variable_allowed(self):
+		with patch.object(frappe.db, "db_type", "mariadb"):
+			self.assertTrue(
+				safe_exec_utils.check_safe_sql_query("select count(*) into @c from tabToDo", throw=False)
+			)
+
 	def test_query_builder(self):
 		_locals = dict(out=None)
 		safe_exec(
